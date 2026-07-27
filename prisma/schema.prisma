@@ -1,0 +1,435 @@
+// Schema principal da plataforma de gestão de projetos sincronizada com o Monday.com
+// Ver docs/DATABASE.md para a documentação completa de cada modelo.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================================
+// AUTENTICAÇÃO (NextAuth) + USUÁRIOS
+// ============================================================================
+
+enum UserRole {
+  ADMINISTRADOR
+  DIRETOR
+  COORDENADOR
+  GERENTE_PROJETOS
+  CONSULTOR
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  passwordHash  String?
+  role          UserRole  @default(CONSULTOR)
+  image         String?
+  active        Boolean   @default(true)
+  emailVerified DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts Account[]
+  sessions Session[]
+
+  projectMemberships   ProjectMember[]
+  observations         Observation[]
+  observationEdits     ObservationEdit[]
+  observationComments  ObservationComment[]
+  attachmentsUploaded  Attachment[]
+  historyLogs          HistoryLog[]
+  syncLogsTriggered    SyncLog[]
+  weeklyReviewsCreated WeeklyReview[]
+  assignedItems        Item[]               @relation("ItemAssignee")
+
+  @@index([role])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ============================================================================
+// SINCRONIZADO DO MONDAY.COM
+// ============================================================================
+
+model MondayBoardMapping {
+  id             String    @id @default(cuid())
+  mondayBoardId  String    @unique
+  boardName      String
+  mondayGroupId  String?
+  groupName      String?
+  active         Boolean   @default(true)
+  columnMappings Json?
+  lastSyncCursor String?
+  lastFullSyncAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  /// Board irmão do Monday (ex.: "Projeto - X" quando este mapeamento é o
+  /// "Subelementos de Projeto - X") usado só para ler a estrutura de
+  /// fases/etapas — nunca sincronizado como itens/atividades.
+  phaseBoardId String?
+
+  project Project?
+}
+
+model Client {
+  id             String   @id @default(cuid())
+  name           String
+  mondaySourceId String?  @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  projects Project[]
+}
+
+enum ProjectHealth {
+  GREEN
+  YELLOW
+  RED
+}
+
+model Project {
+  id                      String        @id @default(cuid())
+  name                    String
+  mondayBoardId           String
+  mondayGroupId           String?
+  boardMappingId          String        @unique
+  clientId                String?
+  status                  String?
+  health                  ProjectHealth @default(GREEN)
+  priority                String?
+  serviceType             String?
+  plannedStartDate        DateTime?
+  actualStartDate         DateTime?
+  plannedEndDate          DateTime?
+  currentEstimatedEndDate DateTime?
+  percentComplete         Float         @default(0)
+  isArchived              Boolean       @default(false)
+  lastSyncedAt            DateTime?
+  mondayLastActivityAt    DateTime?
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
+
+  client       Client?            @relation(fields: [clientId], references: [id])
+  boardMapping MondayBoardMapping @relation(fields: [boardMappingId], references: [id])
+
+  members       ProjectMember[]
+  items         Item[]
+  tags          ProjectTag[]
+  observations  Observation[]
+  weeklyReviews WeeklyReview[]
+  attachments   Attachment[]
+
+  @@index([mondayBoardId])
+  @@index([clientId])
+  @@index([health])
+  @@index([isArchived])
+}
+
+enum ProjectMemberRole {
+  GERENTE
+  COORDENADOR
+  CONSULTOR
+}
+
+model ProjectMember {
+  id             String            @id @default(cuid())
+  projectId      String
+  userId         String
+  roleOnProject  ProjectMemberRole
+  mondaySourceId String?
+  createdAt      DateTime          @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, userId, roleOnProject])
+  @@index([userId])
+}
+
+model Tag {
+  id    String @id @default(cuid())
+  name  String @unique
+  color String @default("#2563EB")
+
+  projects ProjectTag[]
+}
+
+model ProjectTag {
+  projectId String
+  tagId     String
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tag     Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, tagId])
+}
+
+model Item {
+  id                   String    @id @default(cuid())
+  projectId            String
+  mondayItemId         String    @unique
+  name                 String
+  status               String?
+  assigneeId           String?
+  startDate            DateTime?
+  dueDate              DateTime?
+  completedAt          DateTime?
+  groupName            String?
+  parentItemId         String?
+  isSubitem            Boolean   @default(false)
+  position             Int       @default(0)
+  /// Etapa/fase do projeto (ex.: "Planejamento", "Mapeamento") lida do board
+  /// de fases do Monday (MondayBoardMapping.phaseBoardId) e casada por nome.
+  phaseLabel           String?
+  phaseOrder           Int?
+  mondayLastActivityAt DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assignee     User?          @relation("ItemAssignee", fields: [assigneeId], references: [id])
+  parentItem   Item?          @relation("ItemSubitems", fields: [parentItemId], references: [id])
+  subitems     Item[]         @relation("ItemSubitems")
+  columnValues ColumnValue[]
+  updates      MondayUpdate[]
+
+  @@index([projectId])
+  @@index([assigneeId])
+  @@index([status])
+}
+
+model ColumnValue {
+  id          String  @id @default(cuid())
+  itemId      String
+  columnId    String
+  columnTitle String
+  columnType  String
+  valueText   String?
+  valueJson   Json?
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, columnId])
+}
+
+model MondayUpdate {
+  id              String    @id @default(cuid())
+  itemId          String
+  mondayUpdateId  String    @unique
+  authorName      String?
+  body            String    @db.Text
+  mondayCreatedAt DateTime?
+  createdAt       DateTime  @default(now())
+
+  item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@index([itemId])
+}
+
+// ============================================================================
+// EXCLUSIVO DO SISTEMA (nunca sincronizado com o Monday)
+// ============================================================================
+
+model ProjectStage {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  observations Observation[]
+}
+
+model Observation {
+  id        String   @id @default(cuid())
+  projectId String
+  stageId   String
+  title     String
+  content   String   @db.Text
+  authorId  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  stage   ProjectStage @relation(fields: [stageId], references: [id])
+  author  User         @relation(fields: [authorId], references: [id])
+
+  edits          ObservationEdit[]
+  comments       ObservationComment[]
+  checklistItems ChecklistItem[]
+  attachments    Attachment[]
+
+  @@index([projectId])
+  @@index([stageId])
+}
+
+model ObservationEdit {
+  id              String   @id @default(cuid())
+  observationId   String
+  previousContent String   @db.Text
+  editedById      String
+  editedAt        DateTime @default(now())
+
+  observation Observation @relation(fields: [observationId], references: [id], onDelete: Cascade)
+  editedBy    User        @relation(fields: [editedById], references: [id])
+}
+
+model ObservationComment {
+  id            String   @id @default(cuid())
+  observationId String
+  authorId      String
+  content       String   @db.Text
+  createdAt     DateTime @default(now())
+
+  observation Observation @relation(fields: [observationId], references: [id], onDelete: Cascade)
+  author      User        @relation(fields: [authorId], references: [id])
+}
+
+model ChecklistItem {
+  id            String  @id @default(cuid())
+  observationId String
+  label         String
+  done          Boolean @default(false)
+  order         Int     @default(0)
+
+  observation Observation @relation(fields: [observationId], references: [id], onDelete: Cascade)
+}
+
+enum AttachmentEntityType {
+  OBSERVATION
+  PROJECT
+}
+
+model Attachment {
+  id            String               @id @default(cuid())
+  entityType    AttachmentEntityType
+  observationId String?
+  projectId     String?
+  fileName      String
+  url           String
+  mimeType      String
+  size          Int
+  uploadedById  String
+  createdAt     DateTime             @default(now())
+
+  observation Observation? @relation(fields: [observationId], references: [id], onDelete: Cascade)
+  project     Project?     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  uploadedBy  User         @relation(fields: [uploadedById], references: [id])
+
+  @@index([observationId])
+  @@index([projectId])
+}
+
+model WeeklyReview {
+  id            String   @id @default(cuid())
+  weekStartDate DateTime
+  projectId     String?
+  notes         String   @db.Text
+  decisions     String?  @db.Text
+  participants  String?
+  createdById   String
+  createdAt     DateTime @default(now())
+
+  project   Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User     @relation(fields: [createdById], references: [id])
+
+  @@index([weekStartDate])
+  @@index([projectId])
+}
+
+enum HistoryAction {
+  SYNC
+  STATUS_CHANGE
+  FIELD_UPDATED
+  OBSERVATION_ADDED
+  OBSERVATION_EDITED
+  COMMENT_ADDED
+  FILE_UPLOADED
+  LOGIN
+  WEEKLY_REVIEW_ADDED
+}
+
+model HistoryLog {
+  id          String        @id @default(cuid())
+  entityType  String
+  entityId    String
+  action      HistoryAction
+  actorId     String?
+  description String
+  metadata    Json?
+  createdAt   DateTime      @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+enum SyncStatus {
+  SUCCESS
+  PARTIAL
+  FAILED
+}
+
+enum SyncTrigger {
+  MANUAL
+  CRON
+  SYSTEM
+}
+
+model SyncLog {
+  id            String      @id @default(cuid())
+  startedAt     DateTime    @default(now())
+  finishedAt    DateTime?
+  status        SyncStatus  @default(SUCCESS)
+  boardsSynced  Int         @default(0)
+  itemsCreated  Int         @default(0)
+  itemsUpdated  Int         @default(0)
+  itemsSkipped  Int         @default(0)
+  errors        Json?
+  triggeredBy   SyncTrigger @default(CRON)
+  triggeredById String?
+
+  triggeredByUser User? @relation(fields: [triggeredById], references: [id])
+
+  @@index([startedAt])
+}
